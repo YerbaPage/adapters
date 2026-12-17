@@ -115,9 +115,9 @@ uv run swebench_promax --output-dir /tmp/pmx --data-dir /path/to/local/json   # 
 
 | Agent | Model | Metric | Runs | Dataset Size | Original (mean ± SEM) | Harbor (mean ± SEM) |
 |---|---|---|---|---|---|---|
-| mini-swe-agent@2.4.6 | deepseek-v4.1-flash | Resolved rate (%) | 3 | 28 (16.5%) | 58.3 ± 3.1 | 53.6 ± 3.6 |
+| mini-swe-agent@2.4.6 | deepseek-v4.1-flash | Resolved rate (%) | 3 | 28 (16.5%) | 56.0 ± 2.4 | 51.2 ± 3.1 |
 
-Per run: original 64.3 / 57.1 / 53.6, Harbor 60.7 / 50.0 / 50.0; the run ranges overlap.
+Per run: original 60.7 / 53.6 / 53.6, Harbor 57.1 / 50.0 / 46.4; the run ranges overlap. (The 10 parity tasks whose images were rebuilt on 2026-12-17 were rerun on both sides against the new digest-pinned images and merged with the 18 unaffected tasks.)
 
 - **Subset:** `src/swebench_promax/parity_task_ids.txt`, 28 tasks, 4 per language (all 7 languages), drawn by
   `make_parity_subset.py` with a fixed seed (20261121) from tasks sorted by instance id. Both sides use
@@ -132,7 +132,7 @@ Per run: original 64.3 / 57.1 / 53.6, Harbor 60.7 / 50.0 / 50.0; the run ranges 
 - **Links:** [original benchmark](https://github.com/key4127/SWE-Bench-ProMax) ·
   [adapter PR](https://github.com/harbor-framework/adapters/pull/125) ·
   [dataset PR](https://github.com/harbor-framework/harbor-datasets/pull/300) ·
-  [parity artifacts](https://huggingface.co/datasets/swe-bench-promax/SWE-Bench-ProMax-harbor-parity/tree/2b35a0789bf8122d02d0bcea0d4686652bf3713a)
+  [parity artifacts](https://huggingface.co/datasets/swe-bench-promax/SWE-Bench-ProMax-harbor-parity/tree/7e28bd3cbe2186921a2145348ff04764b48224d1)
   ([parity-experiments#301](https://huggingface.co/datasets/harborframework/parity-experiments/discussions/301))
 
 Reproduction (any OpenAI-compatible endpoint serving the model):
@@ -147,7 +147,8 @@ python src/inference/run_mini_swe_agent.py --model openai/deepseek-v4.1-flash \
 python src/evaluation/test_run.py --pred runs/parity_run1/preds.json \
     --golden data/swe-bench-promax.json --eval data/eval.json --output runs/parity_run1/pass_rate.json
 
-# Harbor side
+# Harbor side (pass MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT=40 into the agent container via job config env,
+# as Harbor runs mini-swe-agent inside the container rather than inheriting host shell exports)
 uv run swebench_promax --split parity --output-dir datasets/swebench_promax_parity
 harbor run -p datasets/swebench_promax_parity -a mini-swe-agent -m openai/deepseek-v4.1-flash \
     --ak version=2.4.6 --allow-agent-host <endpoint host> --agent-setup-timeout-multiplier 3 -n 4
@@ -179,9 +180,17 @@ harbor run -p datasets/swebench_promax_parity -a mini-swe-agent -m openai/deepse
   `--allow-agent-host`. In the parity runs the allowlist was `api.openai.com`, `api.anthropic.com` and
   `172.17.0.1`, the Docker bridge host serving the model endpoint; prefer the endpoint's own host. No
   code-hosting or package host was allowed on either side.
-- **Oracle validation (2026-11-23):** `harbor run` (Harbor 0.26.0, local Docker) on all **170** tasks with the
+- **Image cleanup (2026-12-17):** 65 task images that previously carried a `tail -f /dev/null` evaluation
+  layer (`/tmp/patch.diff`, `/tmp/evaluate-online.sh`, and/or reference-patch build outputs such as Bazel
+  `dist/bin`/`bazel-out`/`command.log`, Rust `/testbed/target`, Gradle/Maven `build/`/`target/`/`surefire-reports`,
+  or Python `__pycache__`/`.pytest_cache`) were cleaned, flattened into single-layer images (so no lower layer
+  retains those files), audited (`65/65` clean; remaining `105/105` unaffected images re-audited clean),
+  re-verified offline (`65/65` Oracle 1.0, `65/65` NOP 0.0), and republished with updated digests in
+  `image_digests.json`.
+- **Oracle validation (2026-11-23; 65 rebuilt images re-verified 2026-12-17):** `harbor run` (Harbor 0.26.0, local Docker) on all **170** tasks with the
   published, digest-pinned images, one job per agent with `-n 4`, separate verifier with no network: the
-  `oracle` agent gives reward 1.0 on 170/170 and the `nop` agent gives 0.0 on 170/170, 0 exceptions.
+  `oracle` agent gives reward 1.0 on 170/170 and the `nop` agent gives 0.0 on 170/170, 0 exceptions; all 65
+  rebuilt images were re-verified offline (`65/65` Oracle 1.0, `65/65` NOP 0.0) after flattening.
 - **Grading integrity.** The verifier sees only the patch, in a fresh container, so changes to the agent's
   environment (installed packages, `sitecustomize.py`, `PYTHONPATH`, background processes) cannot affect
   grading. A patch that touches `.git/` is rejected, and the reward file starts at 0 and is only set when
@@ -196,9 +205,13 @@ harbor run -p datasets/swebench_promax_parity -a mini-swe-agent -m openai/deepse
   skip-worktree file (an edited `.bazelversion`), so an agent's change to that file would not be part of its
   patch. 19 images list files in `.git/info/exclude`; every entry is a single file (build outputs, stray
   pip files, two `.cargo/config.toml`), with no directories or glob patterns.
-- **Collection failures are not scored.** If exporting the patch fails or times out, `model.patch` is not
-  written and `tests/test.sh` exits without a reward, so Harbor records the trial as an error rather
-  than a 0.
+- **Collection errors vs. infrastructure loss.** If `[[verifier.collect]]` completes inside the agent
+  container but `git` fails because of an agent-controlled repository state (e.g. a leftover
+  `.git/index.lock` or removed `.git`), it writes `collect_status` = `git_error rc=<n>` and `tests/test.sh`
+  grades the trial as 0 (`COLLECT_REPO_ERROR`), matching the upstream runner's empty-patch semantics so an
+  agent cannot drop difficult tasks from the denominator. If the container disconnects or collection times
+  out before completing, `collect_status` is absent and `tests/test.sh` exits without writing a reward so
+  Harbor records an unscored infrastructure error (`COLLECT_INFRA_FAILED`).
 - **Hidden test patch location:** the eval script embeds the hidden test patch, and it lives in
   `tests/`, which Harbor only mounts for the verifier.
 
